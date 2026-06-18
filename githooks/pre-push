@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+#
+# pre-push gate: refuse to push if the solution does not compile.
+#
+# Catches the class of break that took down RIS `patch` CI (a file referencing a
+# type that exists nowhere in the tree) BEFORE it leaves your machine. Builds the
+# FULL solution — no shortcuts.
+#
+# Bypass (use sparingly, e.g. WIP/docs-only branches):
+#   git push --no-verify
+#   SKIP_BUILD_HOOK=1 git push
+#
+set -euo pipefail
+
+if [[ "${SKIP_BUILD_HOOK:-}" == "1" ]]; then
+  echo "[pre-push] SKIP_BUILD_HOOK=1 set — skipping build gate."
+  exit 0
+fi
+
+ROOT="$(git rev-parse --show-toplevel)"
+cd "$ROOT"
+
+CONFIG="${HOOK_BUILD_CONFIG:-Release}"   # matches CI (docker publish uses Release)
+
+# Auto-detect root-level solution(s) so this identical hook works in every repo.
+mapfile -t SOLUTIONS < <(find . -maxdepth 1 -name "*.sln" | sort)
+if [[ ${#SOLUTIONS[@]} -eq 0 ]]; then
+  echo "[pre-push] No root .sln found — nothing to gate, allowing push."
+  exit 0
+fi
+
+if ! command -v dotnet >/dev/null 2>&1; then
+  echo "[pre-push] ERROR: 'dotnet' not found on PATH — cannot verify the build."
+  echo "[pre-push] Install the .NET SDK, or bypass with 'git push --no-verify' if you know what you're doing."
+  exit 1
+fi
+
+# Portable across boxes that only have a newer SDK (e.g. global.json pins 8.0.0 but only 9.x installed).
+export DOTNET_ROLL_FORWARD="${DOTNET_ROLL_FORWARD:-LatestMajor}"
+export PATH="$PATH:$HOME/.dotnet/tools"
+
+for sln in "${SOLUTIONS[@]}"; do
+  echo "[pre-push] Building full solution ($(basename "$sln"), $CONFIG) before push — no shortcuts..."
+  if ! dotnet build "$sln" -c "$CONFIG" --nologo -clp:ErrorsOnly; then
+    echo ""
+    echo "[pre-push] ❌ BUILD FAILED ($(basename "$sln")) — push ABORTED. Fix the errors above before pushing."
+    echo "[pre-push]    (Emergency bypass: git push --no-verify)"
+    exit 1
+  fi
+done
+
+echo "[pre-push] ✅ Build succeeded — push allowed."
+exit 0
